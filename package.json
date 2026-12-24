@@ -2,7 +2,7 @@
   "name": "bb-plugin-session-history",
   "version": "0.1.1",
   "private": true,
-  "description": "Past Claude Code, Codex and Qwen Code sessions in BB, with the titles the agents gave them.",
+  "description": "Browse Claude Code, Codex, Qwen Code, Cursor and OMP sessions alongside native BB threads.",
   "license": "MIT",
   "author": "Nikolai Marchenko (https://github.com/neonick)",
   "homepage": "https://github.com/neonick/bb-plugin-session-history#readme",
@@ -16,6 +16,8 @@
     "claude-code",
     "codex",
     "qwen-code",
+    "cursor",
+    "oh-my-pi",
     "sessions",
     "history"
   ],
@@ -26,7 +28,7 @@
   },
   "bb": {
     "name": "Session History",
-    "description": "Browse past Claude, Codex and Qwen sessions with their original titles, and continue conversations directly in BB.",
+    "description": "Find and continue sessions from Claude, Codex, Qwen, Cursor, BB and OMP. Choose which sources to search in Settings.",
     "branding": {
       "icon": "Clock"
     },

@@ -2,6 +2,44 @@ import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import type { DatabaseSync } from "node:sqlite";
+import { oneLine, toMs, type TranscriptBuilder } from "./types.js";
+
+/** Optional agent databases are never created or migrated by this plugin. */
+export async function readDb(file: string, read: (db: DatabaseSync) => void | Promise<void>): Promise<void> {
+  if (!(await statFile(file))) return;
+  // Some BB runtimes lack node:sqlite. Keep JSONL readers usable on those hosts.
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    await read(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** Cursor and OMP both store role/content messages with optional tool calls. */
+export function addMessage(builder: TranscriptBuilder, row: Record<string, unknown>): void {
+  const message = row.message as Record<string, unknown> | undefined;
+  const role = row.role ?? message?.role;
+  if ((role !== "user" && role !== "assistant") || message?.synthetic === true) return;
+  const timestamp = toMs(row.timestamp) ?? toMs(message?.timestamp);
+  const content = message?.content ?? row.content;
+  const parts = Array.isArray(content) ? content : [{ type: "text", text: content }];
+  for (const part of parts) {
+    if (part?.type === "text" && typeof part.text === "string") {
+      let text = part.text;
+      if (role === "user") {
+        text = /<user_query>([\s\S]*?)<\/user_query>/.exec(text)?.[1] ?? text.replace(
+          /<(timestamp|user_info|system_instructions|system-reminder|manually_attached_skills)>[\s\S]*?<\/\1>/g, "",
+        );
+      }
+      builder.push(role, text, timestamp);
+    } else if (role === "assistant" && (part?.type === "toolCall" || part?.type === "tool_use") && typeof part.name === "string") {
+      builder.push("tool", `${part.name}: ${oneLine(describeToolInput(part.arguments ?? part.input))}`, timestamp);
+    }
+  }
+}
 
 /**
  * Streams a JSONL file and hands parsed records to `onRecord`. Lines that do

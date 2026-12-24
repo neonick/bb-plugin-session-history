@@ -2,7 +2,7 @@
 // new-thread screen (scoped to the selected project) and a "Sessions" page
 // with the full list and a transcript at /sessions/<agent>/<id>, under which a
 // composer starts a BB thread that continues the session.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Markdown,
@@ -10,6 +10,7 @@ import {
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
   useBbNavigate,
+  useRealtime,
   useRpc,
   type NewThreadRequest,
   type PluginHomepageSectionProps,
@@ -22,16 +23,18 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { locale, t } from "@/lib/i18n";
+import { AGENTS, AGENT_LABELS, type Agent } from "@/lib/sessions/types";
 
-type Agent = SessionRow["agent"];
 type AgentFilter = Agent | "all";
 
 const PANEL_PATH = "sessions";
-const AGENT_LABEL: Record<Agent, string> = { claude: "Claude", codex: "Codex", qwen: "Qwen" };
 const AGENT_TONE: Record<Agent, string> = {
   claude: "bg-orange-500/15 text-orange-600 dark:text-orange-400",
   codex: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
   qwen: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
+  cursor: "bg-zinc-500/15 text-zinc-700 dark:text-zinc-300",
+  bb: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+  omp: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
 };
 
 const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
@@ -81,19 +84,24 @@ async function copy(text: string, done: string) {
 
 function useSessions(projectId: string | null) {
   const rpc = useRpc<typeof rpcContract>();
+  const [revision, reload] = useState(0);
   const [state, setState] = useState<{
+    agents: Agent[];
     sessions: SessionRow[] | null;
     roots: string[];
     error: string | null;
-  }>({ sessions: null, roots: [], error: null });
-  const load = useCallback(() => {
+  }>({ agents: [], sessions: null, roots: [], error: null });
+  useRealtime("sources-changed", () => reload((v) => v + 1));
+  useEffect(() => {
+    let active = true;
+    setState({ agents: [], sessions: null, roots: [], error: null });
     rpc.call("sessions_list", { projectId }).then(
-      (result) => setState({ sessions: result.sessions, roots: result.roots, error: null }),
-      (cause) => setState((prev) => ({ ...prev, error: errorText(cause) })),
+      (result) => { if (active) setState({ ...result, error: null }); },
+      (cause) => { if (active) setState({ agents: [], sessions: [], roots: [], error: errorText(cause) }); },
     );
-  }, [rpc, projectId]);
-  useEffect(load, [load]);
-  return { ...state, reload: load };
+    return () => { active = false; };
+  }, [rpc, projectId, revision]);
+  return state;
 }
 
 function AgentBadge({ agent }: { agent: Agent }) {
@@ -104,7 +112,7 @@ function AgentBadge({ agent }: { agent: Agent }) {
         AGENT_TONE[agent],
       )}
     >
-      {AGENT_LABEL[agent]}
+      {AGENT_LABELS[agent]}
     </span>
   );
 }
@@ -165,54 +173,50 @@ function SessionRowView({
   );
 }
 
-function SessionList({
-  sessions,
-  error,
-  pageSize,
-  showFolder,
-  toolbarExtra,
-}: {
-  sessions: SessionRow[] | null;
-  error: string | null;
+function SessionList({ projectId, pageSize, toolbarExtra }: {
+  projectId: string | null;
   pageSize: number;
-  showFolder: boolean;
   toolbarExtra?: ReactNode;
 }) {
   const navigate = useBbNavigate();
+  // Older BB clients support the settings page but not direct navigation to it.
+  const openSettings = "experimental_toSettings" in navigate && typeof navigate.experimental_toSettings === "function"
+    ? navigate.experimental_toSettings : null;
+  const { agents, sessions, roots, error } = useSessions(projectId);
   const [agent, setAgent] = useState<AgentFilter>("all");
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   useEffect(() => setLimit(pageSize), [agent, query, pageSize]);
 
+  useEffect(() => {
+    if (sessions && agent !== "all" && !agents.includes(agent)) setAgent("all");
+  }, [agent, agents, sessions]);
   const counts = useMemo(() => {
-    const result: Record<AgentFilter, number> = { all: 0, claude: 0, codex: 0, qwen: 0 };
-    for (const session of sessions ?? []) {
-      result.all += 1;
-      result[session.agent] += 1;
-    }
+    const result: Partial<Record<AgentFilter, number>> = { all: sessions?.length ?? 0 };
+    for (const session of sessions ?? []) result[session.agent] = (result[session.agent] ?? 0) + 1;
     return result;
   }, [sessions]);
   const filtered = useMemo(
     () => (sessions ?? []).filter((session) => matches(session, agent, query.trim())),
     [sessions, agent, query],
   );
-  const filters: AgentFilter[] = ["all", "claude", "codex", "qwen"];
+  const filters: AgentFilter[] = ["all", ...agents];
 
   return (
     <div>
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           {filters.map((filter) => (
             <Button
               key={filter}
               size="sm"
               variant="ghost"
               aria-pressed={agent === filter}
-              disabled={filter !== "all" && counts[filter] === 0}
+              disabled={filter !== "all" && !counts[filter]}
               onClick={() => setAgent(filter)}
             >
-              {filter === "all" ? t.all : AGENT_LABEL[filter]}
-              <span className="text-muted-foreground">{counts[filter]}</span>
+              {filter === "all" ? t.all : AGENT_LABELS[filter]}
+              <span className="text-muted-foreground">{counts[filter] ?? 0}</span>
             </Button>
           ))}
         </div>
@@ -224,6 +228,12 @@ function SessionList({
           className="h-8 min-w-48 flex-1"
         />
         {toolbarExtra}
+        {openSettings && (
+          <Button size="sm" variant="ghost" onClick={() => openSettings()}>
+            <Icon name="Settings" />
+            {t.searchSettings}
+          </Button>
+        )}
       </div>
       {error !== null ? (
         <p role="alert" className="mt-3 text-sm text-destructive">
@@ -231,8 +241,10 @@ function SessionList({
         </p>
       ) : null}
       <div className="mt-2">
-        {sessions === null ? (
+        {error !== null ? null : sessions === null ? (
           <EmptyState>{t.loadingList}</EmptyState>
+        ) : agents.length === 0 ? (
+          <EmptyState>{t.noAgents}</EmptyState>
         ) : filtered.length === 0 ? (
           <EmptyState>{t.emptyList}</EmptyState>
         ) : (
@@ -242,10 +254,9 @@ function SessionList({
                 <SessionRowView
                   key={`${session.agent}/${session.id}`}
                   session={session}
-                  showFolder={showFolder}
-                  onOpen={() =>
-                    navigate.toPluginPanel(PANEL_PATH, { subPath: `${session.agent}/${session.id}` })
-                  }
+                  showFolder={roots.length === 0}
+                  onOpen={() => session.agent === "bb" ? navigate.toThread(session.id)
+                    : navigate.toPluginPanel(PANEL_PATH, { subPath: `${session.agent}/${session.id}` })}
                 />
               ))}
             </ul>
@@ -268,14 +279,10 @@ function SessionList({
 
 function HomepageSessions({ projectId }: PluginHomepageSectionProps) {
   const [allFolders, setAllFolders] = useState(false);
-  const { sessions, roots, error } = useSessions(allFolders ? null : projectId);
-  const scoped = !allFolders && roots.length > 0;
   return (
     <SessionList
-      sessions={sessions}
-      error={error}
+      projectId={allFolders ? null : projectId}
       pageSize={8}
-      showFolder={!scoped}
       toolbarExtra={
         projectId !== null ? (
           <Button size="sm" variant="ghost" aria-pressed={allFolders} onClick={() => setAllFolders((v) => !v)}>
@@ -456,6 +463,7 @@ function TranscriptView({ agent, id }: { agent: Agent; id: string }) {
     <div ref={scroller} className="h-full min-h-0 flex-1 overflow-y-auto">
       {error !== null ? (
         <div className="mx-auto max-w-3xl px-4 pt-4 md:px-5">
+          <Button size="sm" variant="ghost" onClick={back}>{t.allSessions}</Button>
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
@@ -487,15 +495,15 @@ function TranscriptView({ agent, id }: { agent: Agent; id: string }) {
 }
 
 function SessionsPage({ subPath }: PluginNavPanelProps) {
-  const [agent, id] = subPath.split("/");
-  const { sessions, error } = useSessions(null);
-  if ((agent === "claude" || agent === "codex" || agent === "qwen") && id) {
+  const [source, id] = subPath.split("/");
+  const agent = AGENTS.find((candidate) => candidate === source);
+  if (agent && agent !== "bb" && id) {
     return <TranscriptView key={`${agent}/${id}`} agent={agent} id={id} />;
   }
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto box-border w-full max-w-3xl px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        <SessionList sessions={sessions} error={error} pageSize={100} showFolder />
+        <SessionList projectId={null} pageSize={100} />
       </div>
     </div>
   );
