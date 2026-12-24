@@ -1,6 +1,14 @@
-export type Agent = "claude" | "codex" | "qwen";
+export const AGENTS = ["claude", "codex", "qwen", "cursor", "bb", "omp"] as const;
+export type Agent = (typeof AGENTS)[number];
 
-export const AGENTS: readonly Agent[] = ["claude", "codex", "qwen"];
+export const AGENT_LABELS: Record<Agent, string> = {
+  claude: "Claude", codex: "Codex", qwen: "Qwen", cursor: "Cursor", bb: "BB", omp: "OMP",
+};
+export const AGENT_NAMES = { ...AGENT_LABELS, claude: "Claude Code", qwen: "Qwen Code" };
+
+export function enabledAgents(values: Record<string, unknown> | undefined): Agent[] {
+  return AGENTS.filter((agent) => values?.[agent] !== false);
+}
 
 export interface SessionSummary {
   agent: Agent;
@@ -16,6 +24,8 @@ export interface SessionSummary {
   archived: boolean;
   file: string;
   sizeBytes: number;
+  /** Native BB threads can belong to a project even outside its source paths. */
+  projectId?: string;
 }
 
 export type EntryRole = "user" | "assistant" | "tool";

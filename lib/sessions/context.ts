@@ -1,14 +1,8 @@
-import type { SessionSummary, Transcript, TranscriptEntry } from "./types.js";
+import { AGENT_NAMES, type SessionSummary, type Transcript, type TranscriptEntry } from "./types.js";
 
 /** Small histories fit directly in the prompt; larger ones are read from a complete snapshot in parts. */
 export const CONTEXT_BUDGET = 100_000;
 export const CONTEXT_PART_SIZE = 20_000;
-
-const AGENT_NAMES: Record<SessionSummary["agent"], string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  qwen: "Qwen Code",
-};
 
 function render(entry: TranscriptEntry): string {
   const label = entry.role === "user" ? "User" : entry.role === "assistant" ? "Assistant" : "Tool call";

@@ -1,32 +1,31 @@
-// bb-plugin-session-history — lists past Claude Code, Codex and Qwen Code
-// sessions from their local stores, with the titles those agents show
-// themselves, renders a read-only transcript, and continues a session as a BB
-// thread that receives the transcript as agent-only context. Session files are
-// only read.
+// Read local session history and continue external sessions in BB. Native BB
+// threads always open in place, without copying their history or sending input.
 import {
   PLUGIN_CLI_OUTPUT_MAX_BYTES,
   defineRpcContract,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   AGENTS,
-  findSession,
+  AGENT_LABELS,
+  createSessionIndex,
+  inFolder,
   isUnder,
-  listSessions,
-  readTranscript,
   resumeCommand,
+  sessionsForProject,
   type Agent,
   type SessionSummary,
 } from "./lib/sessions/index.js";
 import { CONTEXT_BUDGET, continuationContext, fullTranscript, transcriptParts } from "./lib/sessions/context.js";
 
-const agentSchema = z.enum(AGENTS as [string, ...string[]]).transform((value) => value as SessionSummary["agent"]);
+const agentSchema = z.enum(AGENTS);
 
 const sessionSchema = z.object({
-  agent: z.enum(["claude", "codex", "qwen"]),
+  agent: agentSchema,
   id: z.string(),
   title: z.string(),
   firstPrompt: z.string(),
@@ -57,6 +56,7 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({
+      agents: z.array(agentSchema),
       sessions: z.array(sessionSchema),
       roots: z.array(z.string()),
     }),
@@ -91,10 +91,12 @@ export const rpcContract = defineRpcContract({
 });
 
 /** BB provider that continues each agent's sessions. */
-const PROVIDER_FOR: Record<Agent, string> = {
+const PROVIDER_FOR: Record<Exclude<Agent, "bb">, string> = {
   claude: "claude-code",
   codex: "codex",
   qwen: "qwen",
+  cursor: "cursor",
+  omp: "acp-omp",
 };
 
 const linkKey = (agent: Agent, id: string) => `link:${agent}:${id}`;
@@ -107,17 +109,12 @@ function tildify(cwd: string): string {
 }
 
 function toRow(session: SessionSummary): SessionRow {
-  const { file: _file, ...rest } = session;
+  const { file: _file, projectId: _projectId, ...rest } = session;
   return { ...rest, cwd: tildify(session.cwd), resumeCommand: resumeCommand(session) };
 }
 
-const AGENT_LABELS: Record<SessionSummary["agent"], string> = {
-  claude: "Claude",
-  codex: "Codex",
-  qwen: "Qwen",
-};
-
 export default async function plugin(bb: BbPluginApi) {
+  const { listSessions, findSession, readTranscript } = createSessionIndex(bb);
   const warn = (message: string) => bb.log.warn(message);
 
   async function projectRoots(projectId: string | null | undefined): Promise<string[]> {
@@ -151,7 +148,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function availableProvider(agent: Agent): Promise<string | null> {
+  async function availableProvider(agent: Exclude<Agent, "bb">): Promise<string | null> {
     try {
       const providers = await bb.sdk.providers.list();
       const id = PROVIDER_FOR[agent];
@@ -212,29 +209,28 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     async sessions_list({ projectId }) {
-      const roots = await projectRoots(projectId);
-      const all = await listSessions(warn);
-      const sessions =
-        roots.length === 0 ? all : all.filter((s) => roots.some((root) => isUnder(s.cwd, root)));
-      return { sessions: sessions.map(toRow), roots };
+      const [roots, { agents, sessions }] = await Promise.all([projectRoots(projectId), listSessions()]);
+      return { agents, sessions: sessionsForProject(sessions, projectId, roots).map(toRow), roots };
     },
     async session_transcript({ agent, id }) {
-      const session = await findSession(agent, id, warn);
+      const session = await findSession(agent, id);
       if (session === null) throw new Error(`Session ${agent}/${id} not found`);
+      const suggestedCwd = isAbsolute(session.cwd) ? session.cwd : null;
       const [transcript, threadId, suggestedProjectId, suggestedProviderId] = await Promise.all([
         readTranscript(session),
-        linkedThread(agent, id),
-        projectForCwd(session.cwd),
-        availableProvider(agent),
+        agent === "bb" ? id : linkedThread(agent, id),
+        agent === "bb" ? session.projectId ?? null : projectForCwd(suggestedCwd ?? ""),
+        agent === "bb" ? null : availableProvider(agent),
       ]);
-      return { session: toRow(session), ...transcript, threadId, suggestedProjectId, suggestedProviderId, suggestedCwd: session.cwd || null };
+      return { session: toRow(session), ...transcript, threadId, suggestedProjectId, suggestedProviderId, suggestedCwd };
     },
     async session_continue({ agent, id, request }) {
+      if (agent === "bb") throw new Error("Open the original BB thread to continue it");
       const key = linkKey(agent, id);
       const pending = creating.get(key);
       if (pending) return pending;
       const create = async () => {
-        const session = await findSession(agent, id, warn);
+        const session = await findSession(agent, id);
         if (session === null) throw new Error(`Session ${agent}/${id} not found`);
         const existing = await linkedThread(agent, id);
         if (existing !== null) {
@@ -283,20 +279,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  const listUsage = `bb session-history list [--agent ${AGENTS.join("|")}] [--cwd <path>] [--limit <n>] [--json]`;
   const usage = [
     "Usage:",
-    "  bb session-history list [--agent claude|codex|qwen] [--cwd <path>] [--limit <n>] [--json]",
+    `  ${listUsage}`,
     "  bb session-history show <agent> <session-id> [--json]",
   ].join("\n");
 
   bb.cli.register({
     name: "session-history",
-    summary: "List past Claude Code, Codex and Qwen Code sessions and read their transcripts",
+    summary: "Find Claude, Codex, Qwen, Cursor, BB and OMP sessions and read their transcripts",
     commands: [
       {
         name: "list",
         summary: "List past sessions, newest first",
-        usage: "bb session-history list [--agent claude|codex|qwen] [--cwd <path>] [--limit <n>] [--json]",
+        usage: listUsage,
       },
       {
         name: "show",
@@ -313,12 +310,12 @@ export default async function plugin(bb: BbPluginApi) {
       };
       const [command] = args;
       if (command === "list") {
-        const agent = option("--agent");
+        const agent = agentSchema.optional().safeParse(option("--agent"));
+        if (!agent.success || (args.includes("--agent") && !agent.data)) return { exitCode: 1, stderr: usage };
         const cwd = option("--cwd");
         const limit = Math.max(1, Math.min(500, Number(option("--limit") ?? 30) || 30));
-        let sessions = await listSessions(warn);
-        if (agent) sessions = sessions.filter((s) => s.agent === agent);
-        if (cwd) sessions = sessions.filter((s) => isUnder(s.cwd, cwd));
+        let { sessions } = await listSessions(agent.data);
+        if (cwd) sessions = sessions.filter((s) => inFolder(s, cwd));
         const rows = sessions.slice(0, limit).map(toRow);
         if (json) return { exitCode: 0, stdout: JSON.stringify(rows) };
         const lines = rows.map(
@@ -330,7 +327,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (command === "show" && args.length >= 3) {
         const parsed = agentSchema.safeParse(args[1]);
         if (!parsed.success) return { exitCode: 1, stderr: usage };
-        const session = await findSession(parsed.data, args[2]!, warn);
+        const session = await findSession(parsed.data, args[2]!);
         if (session === null) return { exitCode: 1, stderr: `No ${args[1]} session ${args[2]}.` };
         const transcript = await readTranscript(session);
         const entries = json
